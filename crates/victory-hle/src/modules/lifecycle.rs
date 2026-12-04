@@ -296,7 +296,7 @@ fn capture_mouse(hwnd: HWND, active: bool) {
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
         if active && !wm::GetParent(hwnd).is_null() { return; }
-        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        let active = active && !victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
         if !active {
             if state.window == hwnd as usize {
                 wm::ClipCursor(std::ptr::null());
@@ -521,6 +521,19 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_SETCURSOR && (lparam as u16) == wm::HTCLIENT as u16 {
+        if !super::gameinput::native_mouse_enabled() && enabled("VICTORY_MOUSE_CAPTURE") {
+            capture_mouse(hwnd, true);
+        }
+        if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            return 1;
+        }
+    }
+    if victory_gpu::menu_pointer_message(hwnd as usize, message, wparam, lparam) {
+        if message == wm::WM_LBUTTONUP { super::gameinput::on_lbutton_up(); }
+        return 0;
+    }
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && !super::gameinput::native_mouse_enabled()

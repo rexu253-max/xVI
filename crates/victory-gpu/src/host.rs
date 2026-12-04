@@ -4827,7 +4827,7 @@ mod card_steps;
 pub(crate) mod indirects;
 mod font;
 mod lazy;
-mod menu;
+pub(crate) mod menu;
 mod panel;
 pub(crate) mod place;
 mod send;
@@ -9628,6 +9628,7 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    front_plan: FrontPlan,
 }
 
 thread_local! {
@@ -9674,46 +9675,69 @@ fn refresh_front() -> bool {
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
-fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
-    // (Copy, from, to), in the order they come, and the part that gave it to
-    // shaders last.
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    let mut given: Vec<u32> = Vec::new();
-    let (mut part, mut last) = (1, usize::MAX);
-    for step in steps {
-        match step {
-            Touch::Refresh(copy, from, to) => {
-                // (Most come several times on end.)
-                let i = if spans.get(last).is_some_and(|s| s.0 == copy) {
-                    last
-                } else {
-                    *at.entry(copy).or_insert_with(|| {
-                        spans.push((copy, usize::MAX, 0));
-                        given.push(0);
-                        spans.len() - 1
-                    })
-                };
-                last = i;
-                if given[i] != part {
-                    let span = &mut spans[i];
-                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
+#[derive(Default)]
+struct FrontPlan {
+    ranges: Vec<FrontRange>,
+    order: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct FrontRange {
+    from: usize,
+    to: usize,
+    written_in: u32,
+    seen: bool,
+}
+
+impl FrontPlan {
+    /// Reuse the submission's index of refreshed copies and the space from
+    /// the previous submission. Keep first-touch order, including writes
+    /// that precede the first refresh of a copy.
+    fn plan(&mut self, copies: &ByCopy<usize>, steps: impl Iterator<Item = Touch>) {
+        self.order.clear();
+        self.ranges.clear();
+        self.ranges.resize(copies.len(), FrontRange { from: usize::MAX, to: 0, written_in: 0, seen: false });
+        let (mut part, mut last) = (1, None);
+        for step in steps {
+            let copy = match step {
+                Touch::Refresh(copy, ..) | Touch::Write(copy) => copy,
+                Touch::Part => {
+                    part += 1;
+                    continue;
                 }
+                Touch::Title | Touch::Nothing => continue,
+            };
+            let index = if let Some((key, index)) = last && key == copy {
+                index
+            } else if let Some(&index) = copies.get(&copy) {
+                last = Some((copy, index));
+                index
+            } else {
+                debug_assert!(matches!(step, Touch::Write(_)), "refresh missing from the submission index");
+                continue;
+            };
+            let range = &mut self.ranges[index];
+            if !range.seen {
+                range.seen = true;
+                self.order.push(index);
             }
-            Touch::Write(copy) => {
-                let i = *at.entry(copy).or_insert_with(|| {
-                    spans.push((copy, usize::MAX, 0));
-                    given.push(0);
-                    spans.len() - 1
-                });
-                given[i] = part;
+            match step {
+                Touch::Refresh(_, from, to) if range.written_in != part => {
+                    range.from = range.from.min(from);
+                    range.to = range.to.max(to);
+                }
+                Touch::Write(_) => range.written_in = part,
+                _ => {}
             }
-            Touch::Part => part += 1,
-            Touch::Title | Touch::Nothing => {}
         }
     }
-    spans.retain(|s| s.1 < s.2);
-    spans
+
+    fn spans(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.order.iter().filter_map(|&index| {
+            let range = self.ranges[index];
+            (range.from < range.to).then_some((index, range.from, range.to))
+        })
+    }
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -9759,12 +9783,15 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 
 #[cfg(test)]
 mod written_spans_tests {
-    use super::{Touch, front_spans, split, written_spans};
+    use super::{FrontPlan, Touch, split, written_spans};
 
     #[test]
     fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
         use Touch::{Nothing, Part, Refresh, Title, Write};
-        let found = front_spans(
+        let copies = [(1, 0), (2, 1), (3, 2), (4, 3)].into_iter().collect();
+        let mut plan = FrontPlan::default();
+        plan.plan(
+            &copies,
             [
                 Refresh(1, 10, 20),
                 Refresh(1, 12, 25),
@@ -9785,7 +9812,18 @@ mod written_spans_tests {
             ]
             .into_iter(),
         );
-        assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
+        assert_eq!(plan.spans().collect::<Vec<_>>(), [(0, 10, 40), (1, 0, 5), (3, 7, 9)]);
+    }
+
+    #[test]
+    fn a_reused_front_plan_keeps_first_touch_order_and_resets_previous_writes() {
+        use Touch::{Part, Refresh, Write};
+        let copies = [(7, 0), (3, 1)].into_iter().collect();
+        let mut plan = FrontPlan::default();
+        plan.plan(&copies, [Write(3), Write(99), Refresh(7, 4, 8), Part, Refresh(3, 1, 6)].into_iter());
+        assert_eq!(plan.spans().collect::<Vec<_>>(), [(1, 1, 6), (0, 4, 8)]);
+        plan.plan(&copies, [Refresh(3, 2, 4)].into_iter());
+        assert_eq!(plan.spans().collect::<Vec<_>>(), [(1, 2, 4)]);
     }
 
     #[test]
@@ -10044,10 +10082,9 @@ impl Batch {
                 }
             }
         }
-        let found = front_spans(self.touches.drain(..));
-        let spans: Vec<_> = found
-            .into_iter()
-            .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
+        self.front_plan.plan(&self.spans_at, self.touches.drain(..));
+        let spans: Vec<_> = self.front_plan.spans()
+            .map(|(index, from, to)| (self.spans[index].0.clone(), from, to))
             .collect();
         self.front = true;
         for (shadow, from, to) in &spans {
@@ -10096,9 +10133,10 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        let copied = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+        let staged = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+        PREPARING[2].fetch_sub(staged, Ordering::Relaxed);
+        PREPARING[0].fetch_sub(copied, Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -10935,6 +10973,8 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 /// line at the top of the picture (`menu.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+static METER_P95_TENTHS_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Logs how even the frames since the last line were: the median, the 95th
 /// and 99th percentile and the longest interval between presents, and how
 /// many took over 50 and over 100 ms (a frame rate of 30 with every frame
@@ -10952,6 +10992,7 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     };
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
+    METER_P95_TENTHS_MS.store((at(0.95) * 10.0).round() as u32, Ordering::Relaxed);
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
     tracing::info!(
         target: "victory_gpu::frame_times",
@@ -12007,7 +12048,7 @@ impl Host {
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();
-            p.menu.frame();
+            p.menu.frame((width, height), p.hwnd.0 as usize);
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -12966,6 +13007,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if menu::pointer_message(hwnd.0 as usize, message, wparam.0, lparam.0) {
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

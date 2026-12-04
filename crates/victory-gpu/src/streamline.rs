@@ -944,6 +944,8 @@ pub fn host_upscaler(on: bool) {
 /// Whether AMD's own upscaler runs in DLSS's place ([`host_upscaler`]).
 static HOST_UPSCALER: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn host_upscaler_active() -> bool { HOST_UPSCALER.load(Relaxed) }
+
 pub fn serving() -> bool {
     PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
 }

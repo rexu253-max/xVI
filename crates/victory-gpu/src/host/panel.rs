@@ -30,7 +30,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 10;
+const LINES: u32 = 11;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -121,14 +121,15 @@ fn lit(lines: &[String], shape: Shape, x: u32, y: u32) -> bool {
 }
 
 /// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 2], accent: &[u8], pitch: usize) -> Vec<u8> {
     let (width, height) = size(shape, scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, shape, x, y))];
+            let ink = lit(lines, shape, x, y);
+            let colour = if y == 0 || (ink && y < RIM + CELL.1) { accent } else { colours[usize::from(ink)] };
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -200,7 +201,7 @@ fn process_memory() -> (u64, u64) {
 fn generated(fps: f64, per: u32) -> String {
     match per {
         0 | 1 => "FRAME GEN OFF".to_owned(),
-        per => format!("FRAME GEN {per}X  SHOWN {:.1} FPS", fps * f64::from(per)),
+        per => format!("FRAME GEN {per}X  EST. {:.1} FPS", fps * f64::from(per)),
     }
 }
 
@@ -234,10 +235,11 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, output: (u32, u32), host: &Hos
     };
     let rays = if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") { "RAY TRACING ON" } else { "RAY TRACING OFF" };
     vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
+        "XVI / PERFORMANCE".to_owned(),
+        format!("RENDER {fps:.1} FPS  {ms:.1} MS  MAX {worst:.0} MS"),
         format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
         picture,
-        upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
+        if dlss.is_none() && crate::streamline::host_upscaler_active() { "AMD FSR".to_owned() } else { upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))) },
         generated(fps, crate::streamline::shown_per_frame()),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
@@ -296,7 +298,8 @@ impl Buffers {
 
     fn write(&mut self, lines: &[String]) {
         let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.shape, self.scale, colours, self.pitch as usize);
+        let Some([accent, _]) = super::font::accents(self.format) else { return };
+        let picture = painted(lines, self.shape, self.scale, colours, accent, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -733,7 +736,7 @@ mod tests {
     #[test]
     fn generated_frames_are_told() {
         assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
+        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  EST. 165.0 FPS");
         assert!(generated(999.9, 6).len() <= COLUMNS as usize);
     }
 
@@ -753,13 +756,14 @@ mod tests {
             let (width, height) = size(PANEL, scale);
             let pitch = (width * 4).next_multiple_of(256) as usize;
             let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
-            let picture = painted(&lines, PANEL, scale, colours, pitch);
+            let accent = crate::host::font::accents(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap()[0];
+            let picture = painted(&lines, PANEL, scale, colours, accent, pitch);
             assert_eq!(picture.len(), pitch * height as usize);
             let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
             // The rim is black, the first letter's top row lit in its middle.
-            assert_eq!(at(0, 0), colours[0]);
-            assert_eq!(at((RIM + 2) * scale, RIM * scale), colours[1]);
-            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), colours[1]);
+            assert_eq!(at(0, 0), accent);
+            assert_eq!(at((RIM + 2) * scale, RIM * scale), accent);
+            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), accent);
             assert_eq!(at(RIM * scale, RIM * scale), colours[0]);
             // Small letters are shown as capitals, a line and a cell on.
             assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), colours[1]);

@@ -77,3 +77,18 @@ pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
         _ => return None,
     })
 }
+
+/// Teal highlight and selected-row background in the swap chain's native pixel format.
+pub(super) fn accents(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
+    const TEAL: [u8; 4] = (385u32 | 899 << 10 | 834 << 20 | 3 << 30).to_le_bytes();
+    const SHADE: [u8; 4] = (64u32 | 177 << 10 | 209 << 20 | 3 << 30).to_le_bytes();
+    Some(match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => [&[96, 224, 208, 255], &[16, 44, 52, 255]],
+        DXGI_FORMAT_B8G8R8A8_UNORM => [&[208, 224, 96, 255], &[52, 44, 16, 255]],
+        DXGI_FORMAT_R10G10B10A2_UNORM => [&TEAL, &SHADE],
+        DXGI_FORMAT_R16G16B16A16_FLOAT => [
+            &[0, 54, 0, 59, 128, 58, 0, 60], &[0, 44, 128, 49, 128, 50, 0, 60],
+        ],
+        _ => return None,
+    })
+}

@@ -1,5 +1,7 @@
 //! The F1 settings menu. F1 shows and hides it while our window has the
-//! focus; Up/Down pick a setting, Left/Right change it, Enter runs the line
+//! focus. Click to change a setting or activate a row, right-click to go back
+//! through a setting's values, and use the wheel to change pages. Up/Down
+//! pick a setting, Left/Right change it, Enter runs the line
 //! picked (save, save and restart, preload shaders, reset, close), Esc
 //! closes. Preloading saves, ends this run and has the launcher make every
 //! shader before the title starts again (`VICTORY_PRELOAD=1`, `victory
@@ -391,22 +393,25 @@ fn fps_line_on() -> &'static AtomicBool {
     ON.get_or_init(|| AtomicBool::new(std::env::var_os("VICTORY_FPS_LINE").is_none_or(|v| v != "0")))
 }
 
-/// That line: the frames rendered a second and, while frame generation shows more, those shown.
-fn fps_line() -> Option<String> {
-    if !fps_line_on().load(Ordering::Relaxed) {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HudSample { fps: u32, p95: u32, multiplier: u32 }
+
+impl HudSample {
+    fn lines(self) -> Vec<String> {
+        let fps = f64::from(self.fps) / 10.0;
+        let p95 = f64::from(self.p95) / 10.0;
+        let generation = if self.multiplier > 1 {
+            format!("FG {}X / EST. {:.1} FPS", self.multiplier, fps * f64::from(self.multiplier))
+        } else { "FG OFF".to_owned() };
+        vec![format!("XVI / RENDER {fps:.1} FPS"), generation, format!("FRAME {:.1} MS / P95 {p95:.1} MS", 1000.0 / fps)]
     }
-    // The stats panel has that corner (F3), and says the same.
-    if super::panel::shown().load(Ordering::Relaxed) {
-        return None;
-    }
-    let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
-    if fps <= 0.0 {
-        return None;
-    }
-    Some(match crate::streamline::shown_per_frame() {
-        1 => format!("FPS: {fps:.1}"),
-        per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
+}
+
+fn fps_line() -> Option<HudSample> {
+    if !fps_line_on().load(Ordering::Relaxed) || super::panel::shown().load(Ordering::Relaxed) { return None; }
+    let fps = super::METER_FPS_TENTHS.load(Ordering::Relaxed);
+    (fps != 0).then(|| HudSample {
+        fps, p95: super::METER_P95_TENTHS_MS.load(Ordering::Relaxed), multiplier: crate::streamline::shown_per_frame(),
     })
 }
 
@@ -435,8 +440,41 @@ fn shown_value(item: &Item, value: &str, s_at_1440: bool) -> String {
 
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
-fn keys() -> &'static Mutex<Vec<u16>> {
-    static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+enum MenuInput {
+    Key(u16),
+    Click { window: usize, point: (u32, u32), client: (u32, u32), previous: bool },
+    Scroll { window: usize, up: bool },
+}
+
+/// Both the title window and the fallback presenter send client-area events here.
+pub fn pointer_message(window: usize, message: u32, wparam: usize, lparam: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) { return false; }
+    if !matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEWHEEL) { return false; }
+    let hwnd = window as windows_sys::Win32::Foundation::HWND;
+    // Only the active game's client area owns menu input.
+    if hwnd.is_null() || unsafe { GetForegroundWindow() } != hwnd { return false; }
+    let input = match message {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            let (x, y) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+            let mut rect = windows_sys::Win32::Foundation::RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut rect) } == 0 || x < 0 || y < 0 || x >= rect.right || y >= rect.bottom { return true; }
+            MenuInput::Click { window, point: (x as u32, y as u32), client: (rect.right as u32, rect.bottom as u32), previous: message == WM_RBUTTONDOWN }
+        }
+        WM_MOUSEWHEEL => {
+            let delta = (wparam >> 16) as i16;
+            if delta == 0 { return true; }
+            MenuInput::Scroll { window, up: delta > 0 }
+        }
+        _ => return true,
+    };
+    keys().lock().unwrap_or_else(|e| e.into_inner()).push(input);
+    true
+}
+
+fn keys() -> &'static Mutex<Vec<MenuInput>> {
+    static KEYS: OnceLock<Mutex<Vec<MenuInput>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
@@ -451,7 +489,7 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                     // SAFETY: a plain query.
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     if down && !was[i] {
-                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        keys().lock().unwrap_or_else(|e| e.into_inner()).push(MenuInput::Key(vk));
                     }
                     was[i] = down;
                 }
@@ -465,6 +503,26 @@ fn keys() -> &'static Mutex<Vec<u16>> {
 const fn size(scale: u32) -> (u32, u32) {
     ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
 }
+
+
+/// The renderer clips the centered card before copying it to the stretched swap chain.
+fn menu_hit(point: (u32, u32), client: (u32, u32), output: (u32, u32), rows: usize) -> Option<(usize, u32)> {
+    let (width, height) = output;
+    if client.0 == 0 || client.1 == 0 || point.0 >= client.0 || point.1 >= client.1 { return None; }
+    let scale = (height / 540).max(1);
+    let w = size(scale).0.min(width);
+    let h = (((rows as u32 + 9) * CELL.1 + 2 * RIM) * scale).min(height);
+    let x = (u64::from(point.0) * u64::from(width) / u64::from(client.0)) as u32;
+    let y = (u64::from(point.1) * u64::from(height) / u64::from(client.1)) as u32;
+    let x = x.checked_sub((width - w) / 2)?; let y = y.checked_sub((height - h) / 2)?;
+    if x >= w || y >= h { return None; }
+    let col = (x / scale).checked_sub(RIM)? / CELL.0;
+    let row = ((y / scale).checked_sub(RIM)? / CELL.1).checked_sub(3)? as usize;
+    (row < rows && col < COLUMNS).then_some((row, col))
+}
+
+// Stationary pages keep a row under the pointer after a click.
+fn page_first(at: usize, rows: usize) -> usize { at / rows * rows }
 
 fn lit(lines: &[String], x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
@@ -480,7 +538,8 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
 }
 
 fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], accent: Option<[&[u8]; 2]>, pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
+    let width = size(scale).0;
+    let height = (lines.len() as u32 * CELL.1 + 2 * RIM) * scale;
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
@@ -551,17 +610,9 @@ impl Buffers {
         Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, used: false })
     }
 
-    fn write(&mut self, lines: &[String], open: bool) {
+    fn write(&mut self, lines: &[String]) {
         let Some(colours) = colours(self.format) else { return };
-        let accent: Option<[&[u8]; 2]> = if open {
-            match self.format {
-                DXGI_FORMAT_R8G8B8A8_UNORM => Some([&[98, 234, 212, 255], &[13, 47, 47, 255]]),
-                DXGI_FORMAT_B8G8R8A8_UNORM => Some([&[212, 234, 98, 255], &[47, 47, 13, 255]]),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let accent = super::font::accents(self.format);
         let picture = painted(lines, self.scale, colours, accent, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
@@ -582,7 +633,7 @@ pub(super) struct Menu {
     note: String,
     changed: bool,
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
-    painted: Option<String>,
+    painted: Option<HudSample>,
     buffers: Option<Buffers>,
     failed: bool,
     /// The saves in `Saves` that can be imported (read when the menu opens), and the line
@@ -695,10 +746,10 @@ impl Menu {
         let total = rows.len();
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let shown_rows = if self.advanced { ROWS } else { BASIC_ROWS };
-        let first = at.saturating_sub(shown_rows / 2).min(total.saturating_sub(shown_rows));
+        let first = page_first(at, shown_rows);
         let mut out = vec![
             "GTA 6 xVI  /  SETTINGS                     F1 TO CLOSE".to_owned(),
-            "UP/DOWN SELECT   LEFT/RIGHT CHANGE   ENTER APPLY".to_owned(),
+            "CLICK TO CHANGE / RIGHT CLICK BACK / WHEEL FOR NEXT PAGE".to_owned(),
             String::new(),
         ];
         for &row in &rows[first..(first + shown_rows).min(total)] {
@@ -756,7 +807,7 @@ impl Menu {
     fn bind_lines(&self, b: &binds::Binds) -> Vec<String> {
         let mut out = vec![BINDS_TITLE.to_owned(), BINDS_HELP.to_owned(), String::new()];
         let total = binds::ROWS.len() + 1;
-        let first = b.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let first = page_first(b.at, ROWS);
         for row in first..(first + ROWS).min(total) {
             let cursor = if row == b.at { '>' } else { ' ' };
             let line = match binds::ROWS.get(row) {
@@ -797,7 +848,7 @@ impl Menu {
         }
         let rows = ROWS - (out.len() - 3);
         let total = self.imports.len() + 1;
-        let first = self.import_at.saturating_sub(rows / 2).min(total.saturating_sub(rows));
+        let first = page_first(self.import_at, rows);
         for row in first..(first + rows).min(total) {
             let cursor = if row == self.import_at { '>' } else { ' ' };
             let name = self.imports.get(row).map_or_else(|| PICK_BACK.to_owned(), |n| shown_name(n));
@@ -1108,16 +1159,59 @@ impl Menu {
         }
     }
 
-    /// A frame was presented: the keys pressed since the last one.
-    pub(super) fn frame(&mut self) {
+    fn pointer_key(&mut self, input: MenuInput, output: (u32, u32), hwnd: usize) -> Option<u16> {
+        let compact = !self.advanced && !self.picking && self.binds.is_none();
+        let rows = if compact { BASIC_ROWS } else { ROWS };
+        let blank = usize::from(self.picking && self.imports.is_empty());
+        if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) { return None; }
+        let visible = if self.picking || self.binds.is_some() { Vec::new() } else { self.rows() };
+        let (selected, count) = if self.picking { (self.import_at, self.imports.len() + 1) }
+            else if let Some(b) = &self.binds { (b.at, binds::ROWS.len() + 1) }
+            else { (visible.iter().position(|&i| i == self.at).unwrap_or(0), visible.len()) };
+        let per_page = rows - blank;
+        let first = page_first(selected, per_page);
+        let (target, click) = match input {
+            MenuInput::Click { window, point, client, previous } if window == hwnd => {
+                let (row, col) = menu_hit(point, client, output, rows)?;
+                (first + row.checked_sub(blank)?, Some((previous, col)))
+            }
+            MenuInput::Scroll { window, up } if window == hwnd => {
+                let next = if up { first.saturating_sub(per_page) } else { (first + per_page).min(page_first(count - 1, per_page)) };
+                if first == next { return None; }
+                (next, None)
+            }
+            _ => return None,
+        };
+        if target >= count { return None; }
+        if target != selected { self.note.clear(); }
+        if self.picking { self.import_at = target; }
+        else if let Some(b) = self.binds.as_mut() { b.at = target; }
+        else { self.at = visible[target]; }
+        self.changed = true;
+        let (previous, col) = click?;
+        let setting = if self.picking { false } else if let Some(b) = &self.binds {
+            binds::ROWS.get(b.at).is_some_and(|(name, _)| *name == binds::SENSITIVITY)
+        } else { ITEMS.get(self.at).is_some_and(|i| i.var != BINDS && i.var != APPLY_RESTART) };
+        if setting { Some(if previous || col == 30 { VK_LEFT } else { VK_RIGHT }) }
+        else { (!previous).then_some(VK_RETURN) }
+    }
+
+    /// Handle input in arrival order, sharing action and confirmation logic.
+    pub(super) fn frame(&mut self, output: (u32, u32), hwnd: usize) {
         self.warmup();
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() {
             self.hear_binding();
             return;
         }
-        for vk in pressed {
+        let opened_before = Self::open();
+        for input in pressed {
             let open = Self::open();
+            let vk = match input {
+                MenuInput::Key(vk) => vk,
+                pointer if open => match self.pointer_key(pointer, output, hwnd) { Some(vk) => vk, None => continue },
+                _ => continue,
+            };
             // Esc in the key bindings: a wait for a key ends, else back to the settings.
             if open && vk == VK_ESCAPE && let Some(b) = self.binds.as_mut() {
                 if b.waiting.take().is_none() {
@@ -1241,6 +1335,10 @@ impl Menu {
             }
             self.changed = true;
         }
+        if opened_before != Self::open() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_SETCURSOR, HTCLIENT};
+            unsafe { PostMessageW(hwnd as _, WM_SETCURSOR, hwnd, HTCLIENT as isize) };
+        }
         self.hear_binding();
     }
 
@@ -1266,18 +1364,18 @@ impl Menu {
             self.changed = true;
         }
         if self.painted != line {
-            self.painted = line.clone();
+            self.painted = line;
             self.changed = true;
         }
-        let lines = if self.changed { Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()])) } else { None };
+        let lines = if self.changed { Some(line.map_or_else(|| self.lines(), HudSample::lines)) } else { None };
         let Some(buffers) = &mut self.buffers else { return };
         if let Some(lines) = lines {
             self.changed = false;
-            buffers.write(&lines, open);
+            buffers.write(&lines);
         }
         // The whole box in the middle, or of it the first line's part in the corner.
         let (w, h) = match &line {
-            Some(l) => ((l.len() as u32 * CELL.0 + 2 * RIM) * scale, (CELL.1 + 2 * RIM) * scale),
+            Some(_) => ((35 * CELL.0 + 2 * RIM) * scale, (3 * CELL.1 + 2 * RIM) * scale),
             None if !self.advanced && !self.picking && self.binds.is_none() =>
                 (size(scale).0, ((BASIC_ROWS as u32 + 9) * CELL.1 + 2 * RIM) * scale),
             None => size(scale),
@@ -1291,7 +1389,7 @@ impl Menu {
                 if std::mem::replace(&mut buffers.used, true) {
                     list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
+                list.CopyBufferRegion(&buffers.card, 0, &buffers.uploads[buffers.turn].0, 0, u64::from(h) * u64::from(buffers.pitch));
                 list.ResourceBarrier(&[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             }
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1476,6 +1574,63 @@ mod binds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_rows_match_scaled_clipped_and_fullscreen_cards() {
+        for (out, client) in [((2560,1440),(1280,720)), ((1280,720),(1920,1080)), ((320,200),(640,400))] {
+            for rows in [BASIC_ROWS, ROWS] {
+                let scale = (out.1 / 540u32).max(1);
+                let left = (out.0 - size(scale).0.min(out.0)) / 2;
+                let top = (out.1 - (((rows as u32 + 9) * CELL.1 + 2 * RIM) * scale).min(out.1)) / 2;
+                let client_point = |col: u32, row: u32| {
+                    let x = left + (RIM + col * CELL.0 + 2) * scale;
+                    let y = top + (RIM + row * CELL.1 + 3) * scale;
+                    ((x * client.0).div_ceil(out.0), (y * client.1).div_ceil(out.1))
+                };
+                assert_eq!(menu_hit(client_point(30, 3), client, out, rows), Some((0, 30)));
+                assert_eq!(menu_hit(client_point(2, 5), client, out, rows), Some((2, 2)));
+                assert_eq!(menu_hit(client_point(2, 2), client, out, rows), None);
+                assert_eq!(menu_hit(client, client, out, rows), None);
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_preserves_pages_actions_and_import_confirmation() {
+        let mut m = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, advanced: false, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let out = (1280,720);
+        let hit = |row: u32, rows: usize, col: u32, previous| {
+            let x = (out.0 - size(1).0)/2 + RIM + col*CELL.0;
+            let y = (out.1 - ((rows as u32 + 9)*CELL.1 + 2*RIM))/2 + RIM + (row+3)*CELL.1;
+            MenuInput::Click { window: 1, point: (x,y), client: out, previous }
+        };
+        assert_eq!(m.pointer_key(hit(0,BASIC_ROWS,2,false),out,1), Some(VK_RIGHT));
+        assert_eq!(m.pointer_key(hit(0,BASIC_ROWS,30,false),out,1), Some(VK_LEFT));
+        assert_eq!(m.pointer_key(hit(0,BASIC_ROWS,2,true),out,2), None);
+        m.picking = true;
+        assert_eq!(m.pointer_key(hit(0,ROWS,2,false),out,1), None);
+        m.imports = (0..25).map(|n| n.to_string()).collect();
+        m.note = CONFIRM_IMPORT.to_owned();
+        assert_eq!(m.pointer_key(hit(1,ROWS,2,false),out,1), Some(VK_RETURN));
+        assert!(m.note.is_empty());
+        m.pointer_key(MenuInput::Scroll { window: 1, up: false },out,1);
+        assert_eq!(m.import_at, ROWS);
+        assert_eq!(m.pointer_key(hit(2,ROWS,2,false),out,1), Some(VK_RETURN));
+        assert_eq!(m.import_at, ROWS + 2);
+        assert_eq!(m.pointer_key(hit(19,ROWS,2,false),out,1), None);
+    }
+
+    #[test]
+    fn compact_meter_labels_estimates_and_fits_the_card() {
+        for multiplier in [1, 2, 6] {
+            let rows = HudSample { fps: 300, p95: 400, multiplier }.lines();
+            assert_eq!(rows[0], "XVI / RENDER 30.0 FPS");
+            assert_eq!(rows[2], "FRAME 33.3 MS / P95 40.0 MS");
+            if multiplier == 2 { assert_eq!(rows[1], "FG 2X / EST. 60.0 FPS"); }
+            if multiplier == 1 { assert_eq!(rows[1], "FG OFF"); }
+            assert!(rows.iter().all(|r| r.len() <= 35));
+        }
+    }
 
     /// A mark that lands ends the warm-up; one that cannot (here, beside a
     /// file of the same name) does not: the launcher arms a new warm-up

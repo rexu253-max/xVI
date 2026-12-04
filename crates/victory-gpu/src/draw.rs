@@ -4290,12 +4290,11 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = rest(6, || crate::texture::is_staged(resource));
-            // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            let tabled = rest(6, || crate::texture::staged_covers(resource, first));
             if !tabled
                 && let Some((at, len)) = timed(2, || crate::texture::unchanged_span(resource, first))
             {
