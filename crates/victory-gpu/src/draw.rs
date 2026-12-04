@@ -1535,7 +1535,7 @@ impl Tells<'_> {
                 Told::Recheck(due, at, print, looks, uploaded) => {
                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
                 }
-                Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
+                Told::Later { frame, most, mapped } => host.texture_slot_later(index, write, frame, most, mapped),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
             });
             return;
@@ -4108,7 +4108,7 @@ impl State {
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
                     rest(0, || host.texture_slot_gone(index));
-                    tells.tell(index, write, Told::Later(frame, most));
+                    tells.tell(index, write, Told::Later { frame, most, mapped });
                     continue;
                 }
                 rest(0, || host.texture_slot_here(index));
@@ -4117,7 +4117,7 @@ impl State {
                     if mapped <= rest(0, || host.texture_slot_mapped(index)) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::NO_MORE);
-                        tells.tell(index, write, Told::Later(frame, most));
+                        tells.tell(index, write, Told::Later { frame, most, mapped });
                         continue;
                     }
                     if !crate::texture::committed(address as *const u8, 1) {

@@ -1364,10 +1364,9 @@ impl TextureQueue {
 
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
-    ///   only part of it): the look is a query, and memory that has
-    ///   arrived since is what the title streamed in last;
-    /// - then the others, the newest write first and the oldest next, in
+    /// - alternate a retry with a first look while both are due. The pass
+    ///   can stop at its time limit anywhere in the returned list;
+    /// - among first looks, take the newest write and the oldest next, in
     ///   turns: slot order served the low slots of a backlog of
     ///   25,000-40,000 while the textures of the shot on screen waited
     ///   (run 52: 98% of the drawn pixels had no colour texture in the
@@ -1480,8 +1479,8 @@ pub(crate) enum Told {
     /// Uploaded whole, looked at again ([`HostHeap::texture_slot_recheck`]):
     /// from frame, memory (address, bytes), fingerprint, looks, upload frame.
     Recheck(u64, (u64, u64), u64, u8, u64),
-    /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
-    Later(u64, u64),
+    /// Retry after backoff. Zero mapped bytes ends the previous partial upload.
+    Later { frame: u64, most: u64, mapped: u64 },
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
     Held(u64),
 }
@@ -1521,55 +1520,39 @@ impl Due {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, checked } = self;
-        // By the number of the write, counted over the run.
-        if again.len() > max {
-            again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
-            again.truncate(max);
+        let cap = (again.len() + fresh.len()).min(max);
+        let retries = again.len().min(cap.div_ceil(2).max(cap.saturating_sub(fresh.len())));
+        let first = cap - retries;
+        if again.len() > retries {
+            again.select_nth_unstable_by_key(retries, |e| std::cmp::Reverse(e.1));
+            again.truncate(retries);
         }
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-        let cap = (again.len() + fresh.len()).min(max);
+        // Select just the newest and oldest writes needed for this pass.
+        let newest = first.div_ceil(2);
+        if newest > 0 && newest < fresh.len() {
+            fresh.select_nth_unstable_by_key(newest, |e| std::cmp::Reverse(e.1));
+        }
+        let (new, rest) = fresh.split_at_mut(newest);
+        let oldest = first / 2;
+        if oldest > 0 && oldest < rest.len() {
+            rest.select_nth_unstable_by_key(oldest, |e| e.1);
+        }
+        let old = &mut rest[..oldest];
+        new.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        old.sort_unstable_by_key(|e| e.1);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        for &(index, write, checked_pos) in &again {
-            order.push((index, write));
-            known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
-        }
-        let need = max - order.len();
-        if need > 0 && !fresh.is_empty() {
-            if fresh.len() > need {
-                // Only select the `top_n` newest and `bot_n` oldest entries
-                // instead of sorting the entire fresh backlog.
-                let top_n = need.div_ceil(2);
-                let bot_n = need / 2;
-                fresh.select_nth_unstable_by_key(top_n, |e| std::cmp::Reverse(e.1));
-                let (top, rest) = fresh.split_at_mut(top_n);
-                top.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                if bot_n > 0 {
-                    rest.select_nth_unstable_by_key(bot_n, |e| e.1);
-                    let bot = &mut rest[..bot_n];
-                    bot.sort_unstable_by_key(|e| e.1);
-                    for i in 0..bot_n {
-                        order.push(top[i]);
-                        order.push(bot[i]);
-                    }
-                }
-                if top_n > bot_n {
-                    order.push(top[bot_n]);
-                }
-            } else {
-                fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-                let (mut new, mut old) = (0, fresh.len());
-                while new < old && order.len() < max {
-                    order.push(fresh[new]);
-                    new += 1;
-                    if new < old && order.len() < max {
-                        old -= 1;
-                        order.push(fresh[old]);
-                    }
-                }
+        for i in 0..retries.max(first) {
+            if let Some(&(index, write, pos)) = again.get(i) {
+                order.push((index, write));
+                known.push((pos != NO_CHECKED).then(|| checked[pos as usize]));
+            }
+            if i < first {
+                order.push(if i % 2 == 0 { new[i / 2] } else { old[i / 2] });
+                known.push(None);
             }
         }
-        known.resize(order.len(), None);
         (order, known)
     }
 }
@@ -1597,9 +1580,16 @@ impl TextureQueue {
 
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
-    fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
+    fn later(&mut self, index: u32, write: u64, frame: u64, most: u64, mapped: u64) {
         if let Some(pos) = self.same_pos(index, write) {
             let e = &mut self.entries[pos];
+            // After a full stream-out, the same number of pages can return
+            // with different contents. The old upload cannot cover them.
+            if mapped == 0 && e.flags & FLAG_MAPPED != 0 {
+                e.flags &= !FLAG_MAPPED;
+                self.mapped.remove(&index);
+                e.looks = 0;
+            }
             if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
                 self.checked.remove(&index);
@@ -2817,7 +2807,7 @@ impl HostHeap {
                     textures.note_served(index, write, frame);
                     textures.recheck(index, write, due, at, print, looks, uploaded);
                 }
-                Told::Later(at, most) => textures.later(index, write, at, most),
+                Told::Later { frame, most, mapped } => textures.later(index, write, frame, most, mapped),
                 Told::Held(due) => textures.hold(index, write, due),
             }
         }
@@ -2883,9 +2873,9 @@ impl HostHeap {
     /// Nothing to upload at title slot `index` now (its memory is not
     /// mapped, or no more of it than before): looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
-    pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
+    pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64, mapped: u64) {
         let mut textures = self.queue(super::queue_site::TELL);
-        textures.later(index, write, frame, most);
+        textures.later(index, write, frame, most, mapped);
     }
 
     /// See [`TextureQueue::hold`].
@@ -7077,8 +7067,8 @@ mod tests {
         }
     }
 
-    /// The queue of textures picked by index serves the slots looked at
-    /// before first, then the newest write and the oldest in turns; a
+    /// The queue alternates retries with first looks at the newest and
+    /// oldest writes. A
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
@@ -7100,7 +7090,7 @@ mod tests {
         let w17 = write(&q, 17);
         let mut frame = 9;
         for wait in [1, 2, 4, 4] {
-            q.later(17, w17, frame, 4);
+            q.later(17, w17, frame, 4, 0);
             assert!(!q.due(frame + wait - 1, 100).iter().any(|d| d.0 == 17));
             frame += wait;
             // Due again, and ahead of every slot never looked at.
@@ -7122,7 +7112,7 @@ mod tests {
         // the pass then says about the old write changes nothing.
         q.written(16, 13, 0, false);
         q.done(16, w16);
-        q.later(16, w16, 13, 4);
+        q.later(16, w16, 13, 4, 0);
         assert_eq!(q.mapped(16), 0);
         assert_eq!(q.due(13, 100)[0].0, 16);
         // A draw that makes the host slot (`seen`) keeps what the queue knows,
@@ -7139,6 +7129,31 @@ mod tests {
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
     }
 
+    #[test]
+    fn a_partial_texture_can_return_after_all_its_pages_leave() {
+        let mut q = TextureQueue::default();
+        let slot = 12;
+        q.written(slot, 1, 1, false);
+        let write = q.entry(slot).unwrap().write;
+        q.partly(slot, write, 2, 8192);
+        q.later(slot, write, 2, 16, 8192);
+        q.later(slot, write, 3, 16, 4096);
+        assert_eq!(q.mapped(slot), 8192);
+
+        q.later(slot, write, 5, 16, 0);
+        assert_eq!(q.mapped(slot), 0);
+        assert!(!q.was_uploaded(slot));
+        assert_eq!(q.due(6, 1), [(slot, write)]);
+
+        // A delayed observation of the old view must leave the new upload intact.
+        q.written(slot, 6, 6, false);
+        let next = q.entry(slot).unwrap().write;
+        q.partly(slot, next, 7, 4096);
+        q.later(slot, write, 7, 16, 0);
+        assert_eq!(q.mapped(slot), 4096);
+        assert!(q.was_uploaded(slot));
+    }
+
     /// A slot uploaded whole that waits for a look again is counted apart:
     /// not as waiting for its memory, and not as the oldest due slot.
     #[test]
@@ -7151,7 +7166,7 @@ mod tests {
         // Slot 1 uploaded whole at frame 10, looked at again from frame 14;
         // slot 2's memory not there at frame 10.
         q.recheck(1, w1, 14, (0x1_0000, 4096), 7, 0, 10);
-        q.later(2, w2, 10, 4);
+        q.later(2, w2, 10, 4, 0);
         let c = q.census(20);
         assert_eq!((c[2], c[5]), (1, 1));
         assert_eq!(c[4], 15, "the oldest is slot 2's write, not slot 1's");
@@ -7648,7 +7663,7 @@ mod tests {
         let w31 = write(&q, 31);
         q.recheck(31, w31, 5, (0x2000, 4096), 9, 0, 2);
         let w32 = write(&q, 32);
-        q.later(32, w32, 2, 4);
+        q.later(32, w32, 2, 4, 0);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(100);
         assert_eq!(order, q.due(u64::MAX, 100));
         assert_eq!(known.len(), order.len());
@@ -7680,7 +7695,7 @@ mod tests {
             (0, Told::Done(None)),
             (1, Told::Done(Some((12, 4096)))),
             (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10)),
-            (3, Told::Later(10, 4)),
+            (3, Told::Later { frame: 10, most: 4, mapped: 0 }),
             (4, Told::Held(30)),
             // A write the queue does not hold any more: dropped.
             (5, Told::Done(None)),
@@ -7691,7 +7706,7 @@ mod tests {
         b.texture_slot_done(0, w(0), None);
         b.texture_slot_done(1, w(1), Some((12, 4096)));
         b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10);
-        b.texture_slot_later(3, w(3), 10, 4);
+        b.texture_slot_later(3, w(3), 10, 4, 0);
         b.texture_slot_held(4, w(4), 30);
         b.texture_slot_done(5, 0, None);
         for at in [10, 11, 12, 14, 30, u64::MAX] {
@@ -7732,7 +7747,7 @@ mod tests {
         assert_ne!(marks.get(1), Some(w1b));
         // Looks, uploads in part and looks again keep entry and mark.
         let w2 = write(&q, 2);
-        q.later(2, w2, 4, 4);
+        q.later(2, w2, 4, 4, 0);
         q.partly(2, w2, 6, 4096);
         q.recheck(2, w2, 8, (0x1000, 4096), 7, 0, 6);
         q.hold(2, w2, 9);
@@ -7829,7 +7844,7 @@ mod tests {
         let w20 = q.entry(20).unwrap().write;
         q.recheck(20, w20, 12, (0x2000, 1024), 99, 0, 5);
         assert!(q.checked(20).is_some());
-        q.later(20, w20, 12, 4);
+        q.later(20, w20, 12, 4, 0);
         assert_eq!(q.checked(20), None);
         check_invariants(&q);
         q.recheck(20, w20, 13, (0x2000, 1024), 99, 0, 5);
@@ -7879,6 +7894,22 @@ mod tests {
         check_invariants(&q);
     }
 
+    #[test]
+    fn first_uploads_reach_the_front_of_a_backlogged_pass() {
+        let mut q = TextureQueue::default();
+        for index in 0..8192 {
+            q.written(index, 1, 1, false);
+            if index < 4096 {
+                let write = q.entry(index).unwrap().write;
+                q.recheck(index, write, 2, (4096, 4096), 1, 0, 1);
+            }
+        }
+        let slots = q.due(2, 4096);
+        // Even if the time budget expires after four slots, the newest
+        // and the oldest first upload have both received a turn.
+        assert_eq!(slots[..4].iter().map(|s| s.0).collect::<Vec<_>>(), [4095, 8191, 4094, 4096]);
+    }
+
     /// `Due::ordered` truncation matches a naive full-sort reference across
     /// `again.len() > max`, `fresh.len() > max`, mixed queues, and edge `max`.
     #[test]
@@ -7898,20 +7929,21 @@ mod tests {
             }
             again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
             fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            let mut order: Vec<(u32, u64)> = again.iter().map(|&(i, w, _)| (i, w)).collect();
-            let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.2).collect();
-            let (mut new, mut old) = (0, fresh.len());
-            while new < old && order.len() < max {
-                order.push(fresh[new]);
-                new += 1;
-                if new < old && order.len() < max {
-                    old -= 1;
-                    order.push(fresh[old]);
+            let mut expected = Vec::new();
+            let mut fresh = std::collections::VecDeque::from(fresh);
+            let mut retries = again.into_iter();
+            let mut newest = true;
+            while expected.len() < max {
+                if let Some((i, w, known)) = retries.next() {
+                    expected.push(((i, w), known));
+                    if expected.len() == max { break; }
                 }
+                if let Some(slot) = if newest { fresh.pop_front() } else { fresh.pop_back() } {
+                    expected.push((slot, None));
+                    newest = !newest;
+                } else if retries.len() == 0 { break; }
             }
-            order.truncate(max);
-            known.resize(order.len(), None);
-            (order, known)
+            expected.into_iter().unzip()
         };
 
         // Mixed queue: 11 `again` (recheck, partly, later) + 17 `fresh`, scrambled write order.
@@ -7929,7 +7961,7 @@ mod tests {
             match k % 3 {
                 0 => mixed.recheck(slot, w, 5, (0x1000 * (u64::from(i) + 1), 4096), u64::from(i) + 1, k as u8, 2),
                 1 => mixed.partly(slot, w, 5, 1024 * (u64::from(i) + 1)),
-                _ => mixed.later(slot, w, 3, 2),
+                _ => mixed.later(slot, w, 3, 2, 0),
             }
         }
         for max in 0..=32 {
