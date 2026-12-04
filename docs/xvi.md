@@ -189,8 +189,8 @@ A dedicated compatibility option is available in the F1 settings menu.
 
 | Mode | Description |
 | :--- | :--- |
-| Standard | Uses the default texture creation threshold |
-| Compatibility | Allows more shader-written textures to be created earlier |
+| Standard | Creates eligible shader-written textures early up to 1 MiB per texture |
+| Compatibility (default) | Raises the threshold to 256 MiB per texture, including larger resources used near shorelines |
 
 Compatibility Mode is intended for users experiencing missing or incorrectly rendered terrain textures.
 

@@ -15,6 +15,11 @@ The first session can stutter while shaders and graphics pipelines are
 compiled. VILauncher builds xVI with Windows MSVC and the Rust version
 specified in the project.
 
+After a session, close the game. To prepare the loading and slow pipelines
+already recorded on this PC, run victory.exe preload --library-only with
+the same adapter and VICTORY_CACHE_DIR that VILauncher uses for this build.
+For a fresh cache, use the regular Preload Shaders action in F1.
+
 Settings and controls
 
 - F1 opens or closes settings. Esc returns to the previous view.
@@ -27,7 +32,9 @@ Settings and controls
 F1 includes Low, Medium and High presets, a Series S or Series X profile,
 frame generation, and display mode. Settings marked LIVE apply immediately.
 Use Save and Restart Now to apply the other changes. Terrain Textures is
-available under More Settings.
+available under More Settings. Fresh installs use Compatibility for shorelines
+and dirt tracks. Select Standard to reduce video memory use. An existing
+saved choice takes precedence.
 
 The compact counter shows render FPS, frame time, 95th-percentile frame time,
 and estimated FPS with frame generation. F3 also shows the console profile,

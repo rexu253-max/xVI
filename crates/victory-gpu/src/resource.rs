@@ -1875,9 +1875,12 @@ fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
     true
 }
 
+#[cfg(windows)]
+pub(crate) const DEFAULT_UNORDERED_NOW_KB: u64 = 256 * 1024;
+
 /// Whether texture `this` gets its host copy when a view of it is written
 /// into a view heap ([`made_with_view`]). `VICTORY_UNORDERED_NOW_KB` is the
-/// most its texels take, 1024 by default; 0: none does, as before.
+/// limit in KiB per texture. Zero disables early creation.
 #[cfg(windows)]
 pub(crate) fn made_with_its_view(this: This) -> bool {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1886,7 +1889,7 @@ pub(crate) fn made_with_its_view(this: This) -> bool {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .and_then(|kb| kb.checked_mul(1024))
-            .unwrap_or(1 << 20)
+            .unwrap_or(DEFAULT_UNORDERED_NOW_KB * 1024)
     });
     !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
 }

@@ -660,7 +660,7 @@ impl Menu {
                 if i.var == PROFILE && index_of(i, &v).is_none() {
                     "custom".to_owned()
                 } else if i.var == TERRAIN && v.is_empty() {
-                    "1024".to_owned()
+                    crate::resource::DEFAULT_UNORDERED_NOW_KB.to_string()
                 } else if i.var == "VICTORY_TEXTURE_MAX" && v.is_empty() {
                     "0".to_owned()
                 } else if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {

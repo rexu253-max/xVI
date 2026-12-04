@@ -320,6 +320,9 @@ enum Command {
     Preload {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
+        /// Rebuild just the local driver library from previously recorded loading and slow pipelines.
+        #[arg(long, conflicts_with = "paths")]
+        library_only: bool,
         /// Threads and processes for each of its steps, to leave the rest of
         /// the PC free (default: `VICTORY_PRELOAD_JOBS`, else each step's
         /// own: every core to translate, two thirds of them to make).
@@ -511,7 +514,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths, jobs } => {
+        Command::Preload { paths, jobs, library_only } => {
             // The launcher and the F1 menu's restart pass it as a switch.
             let jobs = jobs
                 .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
@@ -519,9 +522,11 @@ fn main() -> Result<()> {
             if let Some(n) = jobs {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
-            play::explain_preload();
-            translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, false, None)?;
+            if !library_only {
+                play::explain_preload();
+                translate::precompile(paths, jobs)?;
+                warm::run(jobs, None, false, false, None)?;
+            }
             warm::into_library(jobs)
         }
         #[cfg(windows)]
